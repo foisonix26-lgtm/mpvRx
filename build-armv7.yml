@@ -1,0 +1,40 @@
+name: Build ARMv7 subtitle APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Apply the subtitle patch
+        run: git apply --verbose mpvrx-single-line-subtitles.patch
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install compile SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
+
+      - name: Build APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleStandardDebug -PtargetAbi=armeabi-v7a --stacktrace --no-daemon --max-workers=2
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpvrx-armv7-debug
+          path: app/build/outputs/apk/standard/debug/*.apk
+          if-no-files-found: error
