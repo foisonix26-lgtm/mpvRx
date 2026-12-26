@@ -1,0 +1,289 @@
+diff --git a/app/src/main/java/app/gyrolet/mpvrx/preferences/SubtitlesPreferences.kt b/app/src/main/java/app/gyrolet/mpvrx/preferences/SubtitlesPreferences.kt
+index 227b425..0f17f9b 100644
+--- a/app/src/main/java/app/gyrolet/mpvrx/preferences/SubtitlesPreferences.kt
++++ b/app/src/main/java/app/gyrolet/mpvrx/preferences/SubtitlesPreferences.kt
+@@ -63,6 +63,9 @@ class SubtitlesPreferences(
+   val imageSubsColor = preferenceStore.getInt("image_subs_color", Color.White.toArgb())
+   val secondarySubPinchZoom = preferenceStore.getBoolean("secondary_sub_pinch_zoom", false)
+ 
++  /** One marquee line for plain-text subtitles; ASS/SSA and image tracks are not affected. */
++  val singleLineScrolling = preferenceStore.getBoolean("sub_single_line_scroll", false)
++
+   val overrideAssSubs = preferenceStore.getBoolean("sub_override_ass")
+   val forceRtlSubtitles = preferenceStore.getBoolean("sub_force_ltr", false)
+   val blendSubtitlesWithVideo = preferenceStore.getBoolean("sub_blend_with_video", false)
+diff --git a/app/src/main/java/app/gyrolet/mpvrx/ui/player/PlayerActivity.kt b/app/src/main/java/app/gyrolet/mpvrx/ui/player/PlayerActivity.kt
+index c2f490f..07e67bc 100644
+--- a/app/src/main/java/app/gyrolet/mpvrx/ui/player/PlayerActivity.kt
++++ b/app/src/main/java/app/gyrolet/mpvrx/ui/player/PlayerActivity.kt
+@@ -470,6 +470,7 @@ class PlayerActivity :
+   private var playbackOwnerToken = 0L
+   private var wasInPipMode = false
+   private var isAmbientPipMode by mutableStateOf(false)
++  private var isExternalDisplayActive by mutableStateOf(false)
+ 
+   // The video layout's Liquid Glass samples this album art recording while audio plays there.
+   private var presentationArtworkBackdrop by mutableStateOf<LayerBackdrop?>(null)
+@@ -828,6 +829,7 @@ class PlayerActivity :
+         null
+       } else {
+         ExternalDisplayManager(this) { active ->
++          isExternalDisplayActive = active
+           onExternalDisplayStateChanged(active)
+         }.also {
+           it.enabled = playerPreferences.externalDisplayProjection.get()
+@@ -1488,6 +1490,11 @@ class PlayerActivity :
+       binding.controls.setContent {
+         MpvrxTheme {
+           Box(modifier = Modifier.fillMaxSize()) {
++            // Drawn first so that the controls stay on top of the subtitle.
++            ScrollingSubtitleOverlay(
++              viewModel = viewModel,
++              allowed = !isAmbientPipMode && !isExternalDisplayActive,
++            )
+             if (playerControlsReady) {
+               PlayerControls(
+                 viewModel = viewModel,
+diff --git a/app/src/main/java/app/gyrolet/mpvrx/ui/player/ScrollingSubtitleOverlay.kt b/app/src/main/java/app/gyrolet/mpvrx/ui/player/ScrollingSubtitleOverlay.kt
+new file mode 100644
+index 0000000..1210de9
+--- /dev/null
++++ b/app/src/main/java/app/gyrolet/mpvrx/ui/player/ScrollingSubtitleOverlay.kt
+@@ -0,0 +1,176 @@
++package app.gyrolet.mpvrx.ui.player
++
++import androidx.compose.foundation.MarqueeAnimationMode
++import androidx.compose.foundation.background
++import androidx.compose.foundation.basicMarquee
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.BoxWithConstraints
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.key
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.Shadow
++import androidx.compose.ui.graphics.drawscope.Stroke
++import androidx.compose.ui.platform.LocalDensity
++import androidx.compose.ui.text.TextStyle
++import androidx.compose.ui.text.font.FontStyle
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import app.gyrolet.mpvrx.preferences.MpvConfigOverridePolicy
++import app.gyrolet.mpvrx.preferences.SubtitlesPreferences
++import app.gyrolet.mpvrx.preferences.preference.collectAsState
++import app.gyrolet.mpvrx.ui.player.controls.components.panels.SubtitlesBorderStyle
++import org.koin.compose.koinInject
++
++/** Lets the controls tell a native track hidden by this overlay from one hidden by the user. */
++object ScrollingSubtitleState {
++  var replacingNativeSubtitle by mutableStateOf(false)
++    internal set
++}
++
++// Plain-text formats only. ASS/SSA and image subtitles (PGS, VobSub, DVB) stay with libass.
++private val PLAIN_TEXT_CODECS = setOf("subrip", "srt", "webvtt", "mov_text", "text")
++
++private val LINE_BREAKS = Regex("\\s*[\\r\\n]+\\s*")
++
++@Composable
++fun ScrollingSubtitleOverlay(
++  viewModel: PlayerViewModel,
++  allowed: Boolean,
++) {
++  val preferences = koinInject<SubtitlesPreferences>()
++  val enabled by preferences.singleLineScrolling.collectAsState()
++  if (!enabled || !allowed) return
++
++  val tracks by viewModel.subtitleTracks.collectAsStateWithLifecycle()
++  val sid by PlaybackSession.propString["sid"].collectAsStateWithLifecycle()
++  val codec = tracks.find { it.id == sid?.toIntOrNull() }?.codec?.lowercase()
++  // If mpv.conf owns visibility the native line cannot be hidden, so leave it alone.
++  if (codec !in PLAIN_TEXT_CODECS || MpvConfigOverridePolicy.isOwnedByMpvConf("sub-visibility")) return
++
++  // Hide libass output while we draw, and restore it on track change, PiP, or preference off.
++  val userHidden = remember { mutableStateOf(false) }
++  DisposableEffect(Unit) {
++    userHidden.value = PlaybackSession.getCachedPropertyBoolean("sub-visibility") == false
++    ScrollingSubtitleState.replacingNativeSubtitle = !userHidden.value
++    PlaybackSession.setPropertyBoolean("sub-visibility", false)
++    onDispose {
++      ScrollingSubtitleState.replacingNativeSubtitle = false
++      PlaybackSession.setPropertyBoolean("sub-visibility", !userHidden.value)
++    }
++  }
++  // A visibility toggle from a script or key binding shows up as "yes": apply it to the overlay.
++  LaunchedEffect(Unit) {
++    var sawHidden = false
++    PlaybackSession.propBoolean["sub-visibility"].collect { visible ->
++      if (visible == false) {
++        sawHidden = true
++      } else if (visible == true && sawHidden) {
++        sawHidden = false
++        userHidden.value = !userHidden.value
++        ScrollingSubtitleState.replacingNativeSubtitle = !userHidden.value
++        PlaybackSession.setPropertyBoolean("sub-visibility", false)
++      }
++    }
++  }
++
++  // sub-text follows mpv's own timing, so sub-delay and sub-speed still apply.
++  val rawText by PlaybackSession.propString["sub-text"].collectAsStateWithLifecycle()
++  val line = rawText?.replace(LINE_BREAKS, " ")?.trim().orEmpty()
++  if (userHidden.value || line.isEmpty()) return
++
++  val liveScale by PlaybackSession.propFloat["sub-scale"].collectAsStateWithLifecycle()
++  val livePosition by PlaybackSession.propFloat["sub-pos"].collectAsStateWithLifecycle()
++  val prefScale by preferences.subScale.collectAsState()
++  val prefPosition by preferences.subPos.collectAsState()
++  val fontSize by preferences.fontSize.collectAsState()
++  val textColor by preferences.textColor.collectAsState()
++  val borderColor by preferences.borderColor.collectAsState()
++  val borderSize by preferences.borderSize.collectAsState()
++  val borderStyle by preferences.borderStyle.collectAsState()
++  val backgroundColor by preferences.backgroundColor.collectAsState()
++  val shadowColor by preferences.shadowColor.collectAsState()
++  val shadowOffset by preferences.shadowOffset.collectAsState()
++  val bold by preferences.bold.collectAsState()
++  val italic by preferences.italic.collectAsState()
++
++  BoxWithConstraints(Modifier.fillMaxSize()) {
++    val density = LocalDensity.current
++    // mpv sub sizes are relative to a 720-pixel-high window.
++    val unit = constraints.maxHeight / 720f
++    val textPx = fontSize * (liveScale ?: prefScale) * unit * 0.85f
++    val position = (livePosition ?: prefPosition.toFloat()).coerceIn(0f, 100f)
++    val bottomPx = (100f - position) / 100f * constraints.maxHeight + 22f * unit
++
++    val style =
++      TextStyle(
++        fontSize = with(density) { textPx.toSp() },
++        fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
++        fontStyle = if (italic) FontStyle.Italic else FontStyle.Normal,
++      )
++    val shadow =
++      if (shadowOffset > 0) {
++        Shadow(Color(shadowColor), Offset(shadowOffset * unit, shadowOffset * unit))
++      } else {
++        null
++      }
++
++    Box(
++      modifier =
++        Modifier
++          .align(Alignment.BottomCenter)
++          .fillMaxWidth()
++          .padding(start = 16.dp, end = 16.dp, bottom = with(density) { bottomPx.toDp() }),
++      contentAlignment = Alignment.Center,
++    ) {
++      key(line) {
++        Box(
++          Modifier.basicMarquee(
++            iterations = Int.MAX_VALUE,
++            animationMode = MarqueeAnimationMode.Immediately,
++            initialDelayMillis = 700,
++            repeatDelayMillis = 1000,
++            velocity = 60.dp,
++          ),
++        ) {
++          val boxed = borderStyle != SubtitlesBorderStyle.OutlineAndShadow
++          val background = if (boxed) Modifier.background(Color(backgroundColor)) else Modifier
++          Box(background) {
++            if (!boxed && borderSize > 0) {
++              Text(
++                text = line,
++                maxLines = 1,
++                softWrap = false,
++                style =
++                  style.copy(
++                    color = Color(borderColor),
++                    drawStyle = Stroke(width = borderSize * unit * 2f),
++                    shadow = shadow,
++                  ),
++              )
++            }
++            Text(
++              text = line,
++              maxLines = 1,
++              softWrap = false,
++              style = style.copy(color = Color(textColor), shadow = if (borderSize > 0 && !boxed) null else shadow),
++            )
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/app/src/main/java/app/gyrolet/mpvrx/ui/player/controls/PlayerControlsShared.kt b/app/src/main/java/app/gyrolet/mpvrx/ui/player/controls/PlayerControlsShared.kt
+index c085144..f6df21d 100644
+--- a/app/src/main/java/app/gyrolet/mpvrx/ui/player/controls/PlayerControlsShared.kt
++++ b/app/src/main/java/app/gyrolet/mpvrx/ui/player/controls/PlayerControlsShared.kt
+@@ -9,6 +9,7 @@
+ 
+ package app.gyrolet.mpvrx.ui.player.controls
+ 
++import app.gyrolet.mpvrx.ui.player.ScrollingSubtitleState
+ import android.content.ActivityNotFoundException
+ import android.content.Context
+ import android.content.Intent
+@@ -899,7 +900,10 @@ fun RenderPlayerButton(
+         val primaryVisible by PlaybackSession.propBoolean["sub-visibility"].collectAsState()
+         val secondaryVisible by PlaybackSession.propBoolean["secondary-sub-visibility"].collectAsState()
+         val subtitlesActive =
+-          (primaryId?.let { it > 0 } == true && primaryVisible == true) ||
++          (
++            primaryId?.let { it > 0 } == true &&
++              (primaryVisible == true || ScrollingSubtitleState.replacingNativeSubtitle)
++          ) ||
+             (secondaryId?.let { it > 0 } == true && secondaryVisible == true)
+         ControlsButton(
+           Icons.RoundedFilled.Subtitles,
+diff --git a/app/src/main/java/app/gyrolet/mpvrx/ui/preferences/SubtitlesPreferencesScreen.kt b/app/src/main/java/app/gyrolet/mpvrx/ui/preferences/SubtitlesPreferencesScreen.kt
+index 66fca7f..71235b8 100644
+--- a/app/src/main/java/app/gyrolet/mpvrx/ui/preferences/SubtitlesPreferencesScreen.kt
++++ b/app/src/main/java/app/gyrolet/mpvrx/ui/preferences/SubtitlesPreferencesScreen.kt
+@@ -404,6 +404,21 @@ object SubtitlesPreferencesScreen : ScrollableSettingsScreen {
+ 
+               PreferenceDivider()
+ 
++              val singleLineScrolling by preferences.singleLineScrolling.collectAsState()
++              SwitchPreference(
++                value = singleLineScrolling,
++                onValueChange = { preferences.singleLineScrolling.set(it) },
++                title = { Text(stringResource(R.string.pref_subtitles_single_line_scroll)) },
++                summary = {
++                  Text(
++                    stringResource(R.string.pref_subtitles_single_line_scroll_summary),
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                  )
++                },
++              )
++
++              PreferenceDivider()
++
+               val secondaryPinchZoom by preferences.secondarySubPinchZoom.collectAsState()
+               SwitchPreference(
+                 modifier = Modifier.settingsSearchTarget(R.string.pref_subtitles_secondary_pinch_zoom),
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 315dea5..72b8093 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -3536,4 +3536,6 @@
+   <string name="popup_play_toggle_controls">Show or hide popup controls</string>
+   <string name="popup_play_seek">Seek playback</string>
+   <string name="toast_media_file_missing">This file no longer exists; the list will refresh.</string>
++    <string name="pref_subtitles_single_line_scroll">Single-line scrolling subtitles</string>
++    <string name="pref_subtitles_single_line_scroll_summary">Show SRT, WebVTT and other plain-text subtitles on one line and scroll long ones. ASS/SSA and image subtitles are unchanged.</string>
+ </resources>
